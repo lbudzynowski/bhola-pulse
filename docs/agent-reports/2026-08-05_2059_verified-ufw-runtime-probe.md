@@ -1,118 +1,83 @@
-# Verified UFW runtime probe — raport Juniorki
+# Verified UFW runtime probe — engineering report
 
-## Cel i zakres
+> Historical report from 5 August 2026, translated into English. Status, planned actions and limitations describe that session, not the current release.
 
-Celem sesji było zaimplementowanie bezpiecznego, uprzywilejowanego pomiaru
-rzeczywistego stanu runtime UFW dla Bhola Pulse. Zakres obejmował wyłącznie
-publiczne repozytorium, kod probe, collector, jednostki systemd, packaging,
-testy, dokumentację i walidację artefaktów bez instalowania pakietu.
+## Objective and scope
 
-- Repozytorium: `lbudzynowski/bhola-pulse`
-- Gałąź: `agent/verified-ufw-runtime-probe`
+The objective was to implement a secure privileged measurement of actual UFW runtime state for Bhola Pulse. The scope was limited to the public repository, probe and collector code, systemd units, packaging, tests, documentation and artifact validation without installing the package.
+
+- Repository: `lbudzynowski/bhola-pulse`
+- Branch: `agent/verified-ufw-runtime-probe`
 - Base SHA: `90d704ef93167da5f0ac49fc77eec08cb086ab59`
-- Implementation HEAD przed raportem:
+- Implementation HEAD before the report:
   `00dadaa4e3befcfd1b92012c43123ab2d9d65fbe`
 - CI dependency fix HEAD: `4c8347dcfdb4d5c69d7d9073da242a864e498b98`
-- Wersja funkcjonalna: `0.1.2`
-- Wersja binarna Debian: `0.1.2-1`
+- Functional version: `0.1.2`
+- Debian binary version: `0.1.2-1`
 
-Nie było otwartego PR w Bhola Pulse dotyczącego UFW lub runtime probe. Raport
-diagnostyczny z draft PR `lbudzynowski/bhola-diagnostics#3` wykorzystano tylko
-jako potwierdzenie przyczyny: brak uprawnień powodował `unconfirmed`, a stara
-logika mapowała go bezpodstawnie na `degraded`.
+There was no open Bhola Pulse PR concerning UFW or the runtime probe. An earlier diagnostic report was used only to establish the cause: insufficient privileges produced `unconfirmed`, which the previous logic incorrectly mapped to `degraded`.
 
-## Architektura
+## Architecture
 
-Przepływ danych ma jedną wąską granicę uprawnień:
+The data pipeline has one narrow privilege boundary:
 
 ```text
 systemd root oneshot + CAP_NET_ADMIN
   -> /usr/sbin/nft --json list ruleset
-  -> JSON i graf łańcuchów wyłącznie w pamięci
-  -> minimalny atomowy JSON pod /run
-  -> nieuprzywilejowany collector Bhola Pulse
+  -> JSON and chain graph in memory only
+  -> minimal atomic JSON under /run
+  -> unprivileged Bhola Pulse collector
 ```
 
-Probe nie przyjmuje argumentów, nie uruchamia shella i wykonuje jedną stałą,
-absolutną komendę read-only. Timeout `nft` wynosi 3 sekundy, a jednostki 10
-sekund. Stdout rulesetu istnieje tylko w pamięci procesu; stderr jest kierowany
-do `/dev/null`. Pełny ruleset nie jest logowany, zapisywany ani zwracany.
+The probe accepts no arguments, launches no shell and executes one fixed, absolute read-only command. The `nft` timeout is 3 seconds and the unit timeout is 10 seconds. Ruleset stdout exists only in process memory; stderr is directed to `/dev/null`. The complete ruleset is never logged, stored or returned.
 
-Parser buduje graf łańcuchów z JSON nftables. Rozpoznaje ściśle nazwane łańcuchy
-UFW, `jump` i `goto`, rzeczywiste base chains oraz hook `input`. `active` wymaga
-osiągalnego z hooka input łańcucha UFW zawierającego runtime rules. Pusty
-osiągalny łańcuch jest `inactive`; osierocone artefakty lub niespójny graf są
-`unconfirmed`. Pusty, uszkodzony lub zbyt duży output jest `error`, nigdy
-`inactive`.
+The parser builds a chain graph from nftables JSON. It recognises strictly named UFW chains, `jump` and `goto`, actual base chains and the `input` hook. An `active` result requires a UFW chain reachable from the input hook that contains runtime rules. An empty reachable chain is `inactive`; orphaned artifacts or an inconsistent graph are `unconfirmed`. Empty, malformed or oversized output is `error`, never `inactive`.
 
-## Model zagrożeń
+## Threat model
 
-Chronione są przede wszystkim:
+The primary protection objectives are:
 
-- integralność hostowego rulesetu i konfiguracji UFW;
-- poufność reguł, adresów, portów, interfejsów, komentarzy i liczników;
-- brak ogólnego interfejsu poleceń na granicy root/user;
-- integralność pliku stanu czytanego przez zwykłego użytkownika;
-- odporność collectora na symlinki, TOCTOU, częściowe zapisy, nieprawidłowe
-  prawa, ownera, schemat, typy, enumy i czas;
-- zachowanie prawdziwego hostowego network namespace.
+- Integrity of the host ruleset and UFW configuration;
+- Confidentiality of rules, addresses, ports, interfaces, comments and counters;
+- No general command interface across the root/user boundary;
+- Integrity of the status file consumed by an unprivileged user;
+- Collector resilience to symlinks, TOCTOU, partial writes, invalid permissions, ownership, schema, types, enums and timestamps;
+- Preservation of the actual host network namespace.
 
-Atakujący jako zwykły użytkownik nie może zapisać katalogu ani pliku runtime.
-Collector nie ufa samej ścieżce: wykonuje `lstat()` rodzica i pliku, odrzuca
-symlink, plik innego typu, dodatkowy hardlink, group/world-write, niewłaściwego
-ownera i rozmiar poza limitem. Następnie otwiera z `O_NOFOLLOW`, porównuje
-`fstat()` z wcześniejszym inode i czyta maksymalnie 4097 bajtów.
+An unprivileged attacker cannot write the runtime directory or file. The collector does not trust the path alone: it uses `lstat()` on the parent and file, rejects symlinks, non-regular files, additional hard links, group/world write permissions, incorrect ownership and oversized files. It then opens with `O_NOFOLLOW`, compares `fstat()` with the previously observed inode and reads at most 4097 bytes.
 
-Root pozostaje poza modelem pełnej ochrony: root może zmienić jednostkę, probe,
-ruleset albo zaufany plik. Mechanizm minimalizuje uprawnienia procesu i ekspozycję
-danych, ale nie broni hosta przed już przejętym rootem.
+Root remains outside the full protection model: root can modify the unit, probe, ruleset or trusted file. The mechanism limits process privileges and data exposure, but does not defend a host against an already compromised root account.
 
-## Granica uprawnień
+## Privilege boundary
 
-Tylko `bhola-pulse-ufw-probe.service` działa jako root. Jego
-`CapabilityBoundingSet` zawiera wyłącznie `CAP_NET_ADMIN`; ambient capabilities
-są puste. Dashboard, launcher, provider, Python i binarka `nft` nie dostają
-capabilities, setuid, Polkit ani reguł sudoers.
+Only `bhola-pulse-ufw-probe.service` runs as root. Its `CapabilityBoundingSet` contains only `CAP_NET_ADMIN`; ambient capabilities are empty. The dashboard, launcher, provider, Python and `nft` binary receive no capabilities, setuid, Polkit or sudoers rules.
 
-Nie ma D-Bus, socketu, API ani argumentu użytkownika. `PrivateNetwork=yes` jest
-celowo nieobecne, ponieważ probe musi widzieć network namespace hosta. Jednostka
-ogranicza address families do `AF_UNIX AF_NETLINK` i blokuje adresy IP.
+There is no D-Bus, socket, API or user argument interface. `PrivateNetwork=yes` is deliberately absent because the probe must see the host network namespace. The unit restricts address families to `AF_UNIX AF_NETLINK` and blocks IP addresses.
 
-Lokalny systemd to `255.4-1ubuntu8.16`; wszystkie użyte dyrektywy są obsługiwane
-przez tę wersję. Offline `systemd-analyze security` zwrócił exposure `1.4 OK`.
-Jedyny celowo zaakceptowany punkt dotyczący `UMask=0022` wynika z wymagania, aby
-zwykły dashboard mógł czytać minimalny plik 0644.
+The local systemd version was `255.4-1ubuntu8.16`; all directives used are supported by that version. Offline `systemd-analyze security` reported exposure `1.4 OK`. The intentionally accepted point concerning `UMask=0022` follows from the requirement for the unprivileged dashboard to read the minimal 0644 file.
 
-## Pliki i jednostki
+## Files and units
 
-Najważniejsze pliki:
+Key files:
 
-- `src/bhola_ufw_probe.py` — probe, parser i atomowy writer;
-- `src/bhola_services.py` — zaufany reader i mapowanie collectora;
+- `src/bhola_ufw_probe.py` — probe, parser and atomic writer;
+- `src/bhola_services.py` — trusted reader and collector mapping;
 - `packaging/systemd/bhola-pulse-ufw-probe.service`;
 - `packaging/systemd/bhola-pulse-ufw-probe.timer`;
-- `tests/fixtures/ufw/` i `tests/test_ufw_probe.py`;
+- `tests/fixtures/ufw/` and `tests/test_ufw_probe.py`;
 - `tests/test_services.py`;
 - `tests/test_systemd_packaging.py`;
 - `docs/ufw-runtime-probe.md`;
-- `scripts/build-deb.sh` i `debian/build-pr-source`;
-- `.github/workflows/ci.yml` i `.github/workflows/source-package.yml`.
+- `scripts/build-deb.sh` and `debian/build-pr-source`;
+- `.github/workflows/ci.yml` and `.github/workflows/source-package.yml`.
 
-Service ma `Type=oneshot`, `RuntimeDirectory=bhola-pulse`, mode 0755,
-`RuntimeDirectoryPreserve=yes` i jedyny write allow-list
-`/run/bhola-pulse`. Timer wykonuje pierwszy pomiar po 15–20 sekundach i następne
-co około 45–50 sekund. systemd nie uruchamia równoległej instancji aktywnego
-oneshotu. Nie ma zależności od sieci, catch-up ani pętli retry.
+The service uses `Type=oneshot`, `RuntimeDirectory=bhola-pulse`, mode 0755, `RuntimeDirectoryPreserve=yes` and the sole write allow-list `/run/bhola-pulse`. The timer performs its first measurement after 15–20 seconds and subsequent measurements approximately every 45–50 seconds. systemd does not launch a parallel instance of an active oneshot. There are no network dependencies, catch-up runs or retry loops.
 
-Hardening obejmuje między innymi `NoNewPrivileges`, `ProtectSystem=strict`,
-ochronę home, devices, kernel tunables/modules/logs, control groups, clock i
-hostname, `MemoryDenyWriteExecute`, `RestrictSUIDSGID`, `RestrictRealtime`,
-`RestrictNamespaces`, `ProtectProc=invisible`, `ProcSubset=pid`, native syscall
-architecture oraz deny-list niepotrzebnych klas syscalli.
+Hardening includes `NoNewPrivileges`, `ProtectSystem=strict`, protection of home directories, devices, kernel tunables/modules/logs, control groups, clock and hostname, `MemoryDenyWriteExecute`, `RestrictSUIDSGID`, `RestrictRealtime`, `RestrictNamespaces`, `ProtectProc=invisible`, `ProcSubset=pid`, native syscall architecture and a deny-list of unnecessary syscall classes.
 
-## Schemat pliku runtime
+## Runtime file schema
 
-Ścieżka: `/run/bhola-pulse/ufw-status.json`.
+Path: `/run/bhola-pulse/ufw-status.json`.
 
 ```json
 {
@@ -126,163 +91,113 @@ architecture oraz deny-list niepotrzebnych klas syscalli.
 }
 ```
 
-Maksymalny rozmiar to 4096 bajtów. Wszystkie wartości tekstowe mają zamknięte
-enumy. Pole `detail` jest uzasadnionym rozszerzeniem potrzebnym do rozróżnienia
-zweryfikowanego dowodu od timeoutu, błędu komendy, parsera lub niespójności.
+Maximum size is 4096 bytes. All string values use closed enums. The `detail` field is a justified extension needed to distinguish verified evidence from timeout, command failure, parser failure or inconsistency.
 
-Writer tworzy plik tymczasowy w tym samym katalogu, ustawia 0644, zapisuje,
-flushuje, wykonuje `fsync()`, atomowo zastępuje cel przez `os.replace()` i
-wykonuje `fsync()` katalogu. Katalog i plik nie są zapisywalne przez group/other.
+The writer creates a temporary file in the same directory, sets mode 0644, writes and flushes it, calls `fsync()`, atomically replaces the target through `os.replace()` and calls `fsync()` on the directory. Neither directory nor file is writable by group/other.
 
-JSON nie zawiera rulesetu, stdout, stderr, adresu, portu, interfejsu, komentarza,
-licznika, hostname, użytkownika, machine ID, sekretu ani ścieżki domowej.
+The JSON contains no ruleset, stdout, stderr, address, port, interface, comment, counter, hostname, username, machine ID, secret or home path.
 
-## Mapowanie statusów
+## Status mapping
 
-Próg świeżości wynosi 120 sekund, a tolerancja czasu z przyszłości 5 sekund.
+Freshness threshold: 120 seconds; future timestamp tolerance: 5 seconds.
 
-| Dowód | Status | Confidence | Detail |
+| Evidence | Status | Confidence | Detail |
 | --- | --- | --- | --- |
-| konfiguracja disabled | `off` | high | `config_disabled` |
-| enabled + świeży verified active | `ok` | high | `verified_runtime_active` |
-| enabled + świeży verified inactive | `degraded` | high | `verified_runtime_inactive` |
-| brak pliku | `unknown` | low | `probe_missing` |
-| stary plik | `unknown` | low | `probe_stale` |
-| niebezpieczny lub błędny plik | `unknown` | low | `probe_invalid` |
-| timeout lub błąd probe | `unknown` | low | `probe_error` |
-| osierocony lub niespójny runtime | `unknown` | low | `probe_unconfirmed` |
+| Configuration disabled | `off` | high | `config_disabled` |
+| Enabled + fresh verified active | `ok` | high | `verified_runtime_active` |
+| Enabled + fresh verified inactive | `degraded` | high | `verified_runtime_inactive` |
+| Missing file | `unknown` | low | `probe_missing` |
+| Stale file | `unknown` | low | `probe_stale` |
+| Unsafe or invalid file | `unknown` | low | `probe_invalid` |
+| Timeout or probe error | `unknown` | low | `probe_error` |
+| Orphaned or inconsistent runtime | `unknown` | low | `probe_unconfirmed` |
 
-Najważniejsza regresja jest jawnie pokryta testem: `permission denied` nie
-oznacza `degraded`. Checkout developerski bez systemowego probe bezpiecznie
-pokazuje `unknown` i nie próbuje uruchamiać `nft` jako użytkownik.
+The key regression is explicitly covered by a test: `permission denied` does not mean `degraded`. A development checkout without the system probe safely reports `unknown` and does not attempt to run `nft` as a user.
 
-## Testy
+## Tests
 
-Pełny `scripts/check.sh` zakończył się powodzeniem:
+The complete `scripts/check.sh` succeeded:
 
-- privacy-check;
-- compileall kodu i testów;
-- 116 unittestów;
-- provider self-check;
-- shell syntax.
+- Privacy check;
+- Compileall of source and tests;
+- 116 unit tests;
+- Provider self-check;
+- Shell syntax.
 
-Fixture-based testy probe obejmują active, inactive, pusty podpięty łańcuch UFW,
-osierocone łańcuchy, hook bez UFW, niespójny graf, malformed i empty JSON,
-timeout, nonzero exit, oversized output, brak programu, zapis atomowy, cleanup
-pliku tymczasowego i minimalny prywatny JSON.
+Fixture-based probe tests cover active, inactive, empty connected UFW chains, orphaned chains, a hook without UFW, inconsistent graphs, malformed and empty JSON, timeouts, nonzero exits, oversized output, missing executable, atomic writing, temporary file cleanup and minimal private JSON.
 
-Testy collectora obejmują świeże active/inactive, config disabled, missing,
-stale, symlink, non-regular, group/world-write, oversized, owner/parent,
-schema, enumy, przyszły timestamp, częściowy zapis, probe error i brak
-bezpodstawnego `degraded`.
+Collector tests cover fresh active/inactive results, disabled configuration, missing and stale files, symlinks, non-regular files, group/world write permissions, oversized files, ownership/parent checks, schema, enums, future timestamps, partial writes, probe errors and absence of unjustified `degraded` results.
 
-Testy systemd i packaging obejmują semantykę dyrektyw, jedyną capability,
-hostowy namespace, timer, isolated-root `systemd-analyze verify`, ścieżki
-payloadu, prawa i zakazane mechanizmy.
+Systemd and packaging tests cover directive semantics, the sole capability, host namespace, timer, isolated-root `systemd-analyze verify`, payload paths, permissions and prohibited mechanisms.
 
-## Wyniki walidacji
+## Validation results
 
-- `bash scripts/check.sh`: PASS, 116 testów.
-- `python3 -m unittest discover -s tests -v`: PASS, 116 testów.
-- `python3 scripts/privacy-check.py`: PASS, 68 śledzonych plików przed raportem.
+- `bash scripts/check.sh`: PASS, 116 tests.
+- `python3 -m unittest discover -s tests -v`: PASS, 116 tests.
+- `python3 scripts/privacy-check.py`: PASS, 68 tracked files before this report.
 - `git diff --check`: PASS.
-- isolated-root `systemd-analyze verify`: PASS.
-- offline `systemd-analyze security`: PASS, exposure `1.4 OK`.
-- statyczny scan privilege/nft mutation/full-output logging: PASS.
-- binary package `0.1.2-1`: zbudowany i sprawdzony bez instalacji.
-- unsigned PR source package Noble: build, extract i binary rebuild PASS.
-- unsigned PR source package Resolute: build, extract i binary rebuild PASS.
-- każdy source rebuild ponownie wykonał 116 testów: PASS.
-- source/binary metadata scan na prywatne home path i lokalny username: PASS.
-- orig tar ownership i modes: znormalizowane do `root/root`, 0644/0755.
-- debhelper lifecycle: postinst enable/start, prerm stop, postrm purge stanu
-  timera — PASS.
-- Pierwszy push-run CI: standard checks PASS, binary build FAIL z powodu
-  brakującego `build-essential:native` w kroku instalacji narzędzi workflow.
-- Poprawka CI: workflow instaluje pełne zadeklarowane narzędzia
-  `build-essential debhelper` w jobach binary i release; ponowny wynik należy
-  odnotować w draft PR.
+- Isolated-root `systemd-analyze verify`: PASS.
+- Offline `systemd-analyze security`: PASS, exposure `1.4 OK`.
+- Static scan for privilege boundaries, nft mutation and full-output logging: PASS.
+- Binary package `0.1.2-1`: built and inspected without installation.
+- Unsigned Noble PR source package: build, extraction and binary rebuild PASS.
+- Unsigned Resolute PR source package: build, extraction and binary rebuild PASS.
+- Each source rebuild repeated all 116 tests: PASS.
+- Source/binary metadata scan for private home paths and local usernames: PASS.
+- Original tar ownership and modes: normalised to `root/root`, 0644/0755.
+- Debhelper lifecycle: postinst enable/start, prerm stop, postrm purge of timer state — PASS.
+- First push CI run: standard checks PASS, binary build FAIL because `build-essential:native` was missing from the workflow tool installation step.
+- CI fix: workflow installs the complete declared tool set, `build-essential debhelper`, in the binary and release jobs; the subsequent result was to be recorded in the draft PR.
 
-Debhelper nie był instalowany na hoście. Do lokalnej walidacji pobrano publiczne
-pakiety `.deb` do katalogu tymczasowego i rozpakowano je bez rejestracji w dpkg.
+Debhelper was not installed on the host. For local validation, public `.deb` packages were downloaded to a temporary directory and extracted without registering them with dpkg.
 
-## Packaging i wersja
+## Packaging and versioning
 
-`nftables` zmieniono z `Recommends` na `Depends`, ponieważ obowiązkowy systemowy
-probe nie może działać bez `/usr/sbin/nft`. `iputils-ping` pozostaje
-`Recommends`. Nie dodano ręcznych maintainer scripts; lifecycle jednostek
-generuje debhelper 13 przez `dh_installsystemd`.
+`nftables` changed from `Recommends` to `Depends` because the mandatory system probe requires `/usr/sbin/nft`. `iputils-ping` remains `Recommends`. No manual maintainer scripts were added; debhelper 13 generates unit lifecycle handling through `dh_installsystemd`.
 
-`VERSION` i upstream mają `0.1.2`, a changelog Debian `0.1.2-1`. Bezpośredni
-builder release generuje `bhola-pulse_0.1.2-1_all.deb` i `SHA256SUMS`.
+`VERSION` and the upstream version are `0.1.2`, and the Debian changelog version is `0.1.2-1`. The direct release builder generates `bhola-pulse_0.1.2-1_all.deb` and `SHA256SUMS`.
 
-Fail-closed builder PPA pozostaje przypięty do zweryfikowanego immutable SHA
-wydania 0.1.1 i prawidłowo odrzuca payload 0.1.2. Osobny
-`debian/build-pr-source` tworzy tylko niepodpisane artefakty `~pr1~` do CI.
-Nie zmieniono pinu na branch ani ruchomy ref.
+The fail-closed PPA builder remains pinned to the verified immutable SHA of release 0.1.1 and correctly rejects the 0.1.2 payload. A separate `debian/build-pr-source` generates only unsigned `~pr1~` CI artifacts. The pin was not changed to a branch or moving ref.
 
-## Ryzyka i ograniczenia
+## Risks and limitations
 
-- Parser potwierdza strukturalne podpięcie i obecność reguł UFW, ale nie próbuje
-  udowadniać pełnej semantyki każdej reguły ani skuteczności polityki dla
-  konkretnego pakietu.
-- Probe wymaga `CAP_NET_ADMIN`, bo kernel wymaga go do odczytu rzeczywistego
-  rulesetu. Ryzyko jest ograniczone krótkim procesem, stałą komendą, bounding
-  setem i sandboxem.
-- Wynik może być ważny do 120 sekund. To jawny kompromis między odpornością na
-  opóźnienie timera a świeżością.
-- `RuntimeDirectoryPreserve=yes` zachowuje wynik po końcu oneshotu. Plik jest
-  ulotny i znika po restarcie hosta, lecz może pozostać po stopie jednostki;
-  collector odrzuci go po 120 sekundach.
-- Jednostki nie były instalowane ani uruchamiane przez systemd hosta. Pełna
-  runtime walidacja capability i hostowego netlink pozostaje krokiem po
-  instalacji podpisanego pakietu.
-- Merge zmiany wersji do `main` może uruchomić istniejący workflow GitHub
-  Release. Ten draft PR nie może być scalony, dopóki release nie zostanie
-  świadomie zatwierdzony.
+- The parser establishes structural attachment and presence of UFW rules; it does not attempt to prove the complete semantics of every rule or the effectiveness of policy for a particular packet.
+- The probe requires `CAP_NET_ADMIN` because the kernel requires it to read the actual ruleset. Risk is limited by the short-lived process, fixed command, bounding set and sandbox.
+- Results can remain valid for 120 seconds, an explicit trade-off between timer-delay tolerance and freshness.
+- `RuntimeDirectoryPreserve=yes` retains the result after the oneshot exits. The file is volatile and disappears on host reboot, but can remain after the unit stops; the collector rejects it after 120 seconds.
+- Units were not installed or started by the host systemd. Complete runtime validation of the capability and host netlink remained a post-installation step for the signed package.
+- Merging a version change to `main` could trigger the existing GitHub Release workflow. The draft PR was not to be merged before explicit release approval.
 
-## Plan późniejszego wdrożenia
+## Subsequent deployment plan at the time
 
-1. Poczekać na zielone CI i zakończyć review draft PR.
-2. Przed merge świadomie zatwierdzić release 0.1.2 i osobno zaktualizować pin PPA
-   dopiero do zweryfikowanego immutable commita/tagu.
-3. Zbudować, podpisać i opublikować zgodnie z polityką projektu; zweryfikować
-   tag, checksum i payload.
-4. Zapisać aktualnie zainstalowaną wersję i zachować zweryfikowany pakiet 0.1.1.
-5. Zainstalować 0.1.2-1 przez APT.
-6. Sprawdzić timer, service, `CapabilityBoundingSet`, `NoNewPrivileges`, brak
-   `PrivateNetwork`, `systemd-analyze verify` i `systemd-analyze security`.
-7. Poczekać na dwa interwały, sprawdzić wyłącznie minimalny plik stanu i jego
-   owner/mode/size, a następnie `bhola-pulse --check`.
-8. Nie zmieniać reguł UFW/nftables w ramach wdrożenia.
+1. Obtain green CI and finish reviewing the draft PR.
+2. Explicitly approve release 0.1.2 before merging, and separately update the PPA pin only to a verified immutable commit/tag.
+3. Build, sign and publish according to project policy; verify tag, checksum and payload.
+4. Record the installed version and retain the verified 0.1.1 package.
+5. Install 0.1.2-1 through APT.
+6. Verify timer, service, `CapabilityBoundingSet`, `NoNewPrivileges`, absence of `PrivateNetwork`, `systemd-analyze verify` and `systemd-analyze security`.
+7. Observe two intervals, inspect only the minimal status file and its owner/mode/size, then run `bhola-pulse --check`.
+8. Do not change UFW/nftables rules during deployment.
 
 ## Rollback
 
-Rollback polega na instalacji wcześniej zweryfikowanego pakietu 0.1.1 przez
-APT. Wygenerowane przez debhelper skrypty 0.1.2 zatrzymają i wyłączą timer przy
-downgrade/removal. Potem należy wykonać `daemon-reload` jeśli APT go nie wykonał,
-potwierdzić brak aktywnego timera oraz uruchomić `bhola-pulse --check`.
+The historical plan called for installing the previously verified 0.1.1 package through APT, reloading systemd if APT did not do so, confirming that the timer was not active and running `bhola-pulse --check`. The original report expected the generated debhelper scripts to stop and disable the timer on downgrade/removal; the later [deployment report](2026-08-05_2308_deploy-bhola-pulse-0.1.2.md) identifies the downgrade lifecycle caveat and the need for explicit timer verification.
 
-Stary collector ignoruje ewentualny plik pod `/run`; plik jest ulotny i znika po
-reboocie. Pełne usunięcie zapewnia `apt purge bhola-pulse`. Rollback nie może
-zmieniać UFW ani nftables policy.
+The old collector ignores any remaining file under `/run`; it is volatile and disappears on reboot. Complete removal uses `apt purge bhola-pulse`. Rollback must not change UFW or nftables policy.
 
-## Rzeczy niewykonane
+## Actions not performed during this session
 
-- nie zainstalowano pakietu;
-- nie skopiowano jednostek do systemowego katalogu;
-- nie wykonano `systemctl enable`, `start`, `restart` ani `daemon-reload`;
-- nie wykonano uprzywilejowanego `nft list ruleset`;
-- nie odczytano ani nie opublikowano rzeczywistego rulesetu hosta;
-- nie zmieniono UFW, nftables, systemd, usług ani konfiguracji hosta;
-- nie utworzono tagu ani GitHub Release;
-- nie podpisano ani nie wysłano source package;
-- nie wykonano `dput` ani publikacji PPA;
-- nie scalono PR i nie oznaczono go jako ready.
+- Package installation;
+- Copying units into the system directory;
+- `systemctl enable`, `start`, `restart` or `daemon-reload`;
+- Privileged `nft list ruleset`;
+- Reading or publishing the actual host ruleset;
+- Changes to UFW, nftables, systemd, services or host configuration;
+- Creating a tag or GitHub Release;
+- Signing or uploading the source package;
+- Running `dput` or publishing to the PPA;
+- Merging the PR or marking it ready.
 
-## Potwierdzenie bezpieczeństwa sesji
+## Session safety confirmation
 
-Sesja zmieniła wyłącznie pliki nowego checkoutu repozytorium oraz ignorowane
-lokalne artefakty build/test. Nie instalowano paczek i nie zmieniono stanu
-systemowego Bholi, UFW, nftables ani systemd. Nie utworzono tagu, release ani
-publikacji PPA.
+The session changed only files in the new repository checkout and ignored local build/test artifacts. No packages were installed and no system state of the host, UFW, nftables or systemd was changed. No tag, release or PPA publication was created.
